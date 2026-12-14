@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,6 +22,7 @@ import (
 	"github.com/supabase/auth/internal/conf"
 	"github.com/supabase/auth/internal/conf/confload"
 	"github.com/supabase/auth/internal/crypto"
+	"github.com/supabase/auth/internal/jwtmldsa"
 	"github.com/supabase/auth/internal/models"
 	"github.com/supabase/auth/internal/storage"
 	"github.com/supabase/auth/internal/storage/test"
@@ -1402,4 +1404,71 @@ func TestGenerateAccessTokenAllowLowAAL(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, now.Add(time.Second*time.Duration(config.JWT.Exp)).Unix(), expiresAt)
 	})
+}
+
+type mldsaVectors struct {
+	Claims     jwt.MapClaims   `json:"claims"`
+	JwkPrivate json.RawMessage `json:"jwk_private"`
+	JwkPublic  struct {
+		Kid string `json:"kid"`
+	} `json:"jwk_public"`
+}
+
+// loadMLDSAGlobalConfig loads the asymmetric test config with the vector's private ML-DSA-65 key as the
+// only JWT key, through the normal loader so JWT.SigningKey is populated.
+func loadMLDSAGlobalConfig(t *testing.T) (*conf.GlobalConfiguration, mldsaVectors) {
+	t.Helper()
+
+	raw, err := os.ReadFile("../conf/testdata/mldsa-vectors.json")
+	require.NoError(t, err)
+	var vectors mldsaVectors
+	require.NoError(t, json.Unmarshal(raw, &vectors))
+
+	_, err = confload.LoadGlobal("../../hack/test_asymmetric.env")
+	require.NoError(t, err)
+	t.Setenv("GOTRUE_JWT_KEYS", "["+string(vectors.JwkPrivate)+"]")
+	config, err := confload.LoadGlobalFromEnv()
+	require.NoError(t, err)
+	return config, vectors
+}
+
+func verifyMLDSAToken(t *testing.T, token string, kid string, config *conf.GlobalConfiguration) {
+	t.Helper()
+
+	parsed, _, err := jwt.NewParser().ParseUnverified(token, jwt.MapClaims{})
+	require.NoError(t, err)
+	require.Equal(t, jwtmldsa.Alg, parsed.Header["alg"])
+	require.Equal(t, kid, parsed.Header["kid"])
+
+	publicKey, err := conf.FindPublicKeyByKid(context.Background(), kid, &config.JWT)
+	require.NoError(t, err)
+	parts := strings.Split(token, ".")
+	require.Len(t, parts, 3)
+	sig, err := base64.RawURLEncoding.DecodeString(parts[2])
+	require.NoError(t, err)
+	require.NoError(t, jwtmldsa.SigningMethodMLDSA65.Verify(parts[0]+"."+parts[1], sig, publicKey))
+}
+
+func TestSignJWT_MLDSA(t *testing.T) {
+	config, vectors := loadMLDSAGlobalConfig(t)
+
+	token, err := SignJWT(context.Background(), &config.JWT, vectors.Claims)
+	require.NoError(t, err)
+
+	verifyMLDSAToken(t, token, vectors.JwkPublic.Kid, config)
+}
+
+func (ts *IDTokenTestSuite) TestGenerateIDToken_MLDSA() {
+	config, vectors := loadMLDSAGlobalConfig(ts.T())
+	srv := NewService(config, &panicHookManager{})
+
+	idToken, err := srv.GenerateIDToken(context.Background(), GenerateIDTokenParams{
+		User:     ts.User,
+		ClientID: uuid.Must(uuid.NewV4()),
+		Nonce:    "test-nonce",
+		Scopes:   []string{models.ScopeOpenID},
+	})
+	require.NoError(ts.T(), err)
+
+	verifyMLDSAToken(ts.T(), idToken, vectors.JwkPublic.Kid, config)
 }

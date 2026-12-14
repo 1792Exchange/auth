@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -202,15 +203,14 @@ func (ts *AuthTestSuite) TestParseJWTClaims() {
 			}
 
 			// get signing key and method from config
-			jwk, err := conf.GetSigningJwk(&ts.Config.JWT)
+			signingInfo, err := conf.GetSigningKeyInfo(&ts.Config.JWT)
 			require.NoError(ts.T(), err)
-			signingMethod := conf.GetSigningAlg(jwk)
 			signingKey, err := ts.Config.JWT.SigningKey(context.Background())
 			require.NoError(ts.T(), err)
 
-			userJwtToken := jwt.NewWithClaims(signingMethod, userClaims)
+			userJwtToken := jwt.NewWithClaims(signingInfo.SigningMethod(), userClaims)
 			require.NoError(ts.T(), err)
-			userJwtToken.Header["kid"] = jwk.KeyID()
+			userJwtToken.Header["kid"] = signingInfo.KeyID()
 			userJwt, err := userJwtToken.SignedString(signingKey)
 			require.NoError(ts.T(), err)
 
@@ -224,6 +224,48 @@ func (ts *AuthTestSuite) TestParseJWTClaims() {
 			require.Equal(ts.T(), userJwt, token.Raw)
 		})
 	}
+
+	ts.Run("ML-DSA", func() {
+		vectorBytes, err := os.ReadFile("../conf/testdata/mldsa-vectors.json")
+		require.NoError(ts.T(), err)
+		var vectors struct {
+			JwkPublic json.RawMessage   `json:"jwk_public"`
+			Tokens    map[string]string `json:"tokens"`
+		}
+		require.NoError(ts.T(), json.Unmarshal(vectorBytes, &vectors))
+
+		akpKey, err := conf.ParseAkpKey(vectors.JwkPublic)
+		require.NoError(ts.T(), err)
+
+		ecBytes, err := json.Marshal(cases[2].key)
+		require.NoError(ts.T(), err)
+		ecPrivKey, err := jwk.ParseKey(ecBytes)
+		require.NoError(ts.T(), err)
+		ecPubKey, err := ecPrivKey.PublicKey()
+		require.NoError(ts.T(), err)
+
+		ts.Config.JWT.Keys = conf.JwtKeysDecoder{
+			akpKey.Kid:        conf.JwkInfo{Akp: akpKey},
+			ecPrivKey.KeyID(): conf.JwkInfo{PublicKey: ecPubKey, PrivateKey: ecPrivKey},
+		}
+		ts.Config.JWT.ValidMethods = nil
+		require.NoError(ts.T(), ts.Config.ApplyDefaults())
+
+		req := httptest.NewRequest(http.MethodGet, "http://localhost", nil)
+
+		ctx, err := ts.API.parseJWTClaims(vectors.Tokens["valid"], req)
+		require.NoError(ts.T(), err)
+		require.Equal(ts.T(), vectors.Tokens["valid"], getToken(ctx).Raw)
+
+		expectedErr := apierrors.NewForbiddenError(apierrors.ErrorCodeBadJWT, "")
+		for _, name := range []string{"tampered", "foreign_key"} {
+			_, err := ts.API.parseJWTClaims(vectors.Tokens[name], req)
+			var httpErr *apierrors.HTTPError
+			require.ErrorAs(ts.T(), err, &httpErr, name)
+			require.Equal(ts.T(), expectedErr.HTTPStatus, httpErr.HTTPStatus, name)
+			require.Equal(ts.T(), apierrors.ErrorCodeBadJWT, httpErr.ErrorCode, name)
+		}
+	})
 }
 
 func (ts *AuthTestSuite) TestMaybeLoadUserOrSession() {

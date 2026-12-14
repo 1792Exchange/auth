@@ -770,11 +770,11 @@ func (s *Service) GenerateAccessToken(r *http.Request, tx *storage.Connection, p
 func (s *Service) GenerateIDToken(ctx context.Context, params GenerateIDTokenParams) (string, error) {
 	config := s.config
 
-	signingJwk, err := conf.GetSigningJwk(&s.config.JWT)
+	info, err := conf.GetSigningKeyInfo(&s.config.JWT)
 	if err != nil {
 		return "", fmt.Errorf("error getting signing JWK: %w", err)
 	}
-	signingMethod := conf.GetSigningAlg(signingJwk)
+	signingMethod := info.SigningMethod()
 	if signingMethod == jwt.SigningMethodHS256 {
 		return "", fmt.Errorf("HS256 is not supported for ID token signing")
 	}
@@ -973,18 +973,17 @@ func (s *Service) IssueRefreshToken(r *http.Request, responseHeaders http.Header
 
 // SignJWT signs a JWT token with the configured signing key
 func SignJWT(ctx context.Context, config *conf.JWTConfiguration, claims jwt.Claims) (string, error) {
-	signingJwk, err := conf.GetSigningJwk(config)
+	info, err := conf.GetSigningKeyInfo(config)
 	if err != nil {
 		return "", err
 	}
-	signingMethod := conf.GetSigningAlg(signingJwk)
-	token := jwt.NewWithClaims(signingMethod, claims)
+	token := jwt.NewWithClaims(info.SigningMethod(), claims)
 	if token.Header == nil {
 		token.Header = make(map[string]interface{})
 	}
 
 	if _, ok := token.Header["kid"]; !ok {
-		if kid := signingJwk.KeyID(); kid != "" {
+		if kid := info.KeyID(); kid != "" {
 			token.Header["kid"] = kid
 		}
 	}

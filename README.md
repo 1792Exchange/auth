@@ -146,7 +146,7 @@ comprehensive list of those features:
 4. Group information in JWTs via `GOTRUE_JWT_ADMIN_GROUP_NAME` and other
    configuration fields.
 5. JWT signing. Supabase Auth supports asymmetric keys (RS256 by default;
-   ECC/Ed25519 optional). HS256 is still supported for compatibility, but
+   ECC/Ed25519 and ML-DSA-65 as an RFC 9964 `AKP` key optional). HS256 is still supported for compatibility, but
    migrating to asymmetric keys is recommended for easier validation and
    rotation. Future deprecations will be announced in the changelog. See the
    [JWT Signing Keys](https://supabase.com/docs/guides/auth/signing-keys) and

@@ -2,23 +2,28 @@ package api
 
 import (
 	"net/http"
+	"slices"
 
 	"github.com/lestrrat-go/jwx/v2/jwa"
-	jwk "github.com/lestrrat-go/jwx/v2/jwk"
+	"github.com/supabase/auth/internal/jwtmldsa"
 	"github.com/supabase/auth/internal/models"
 )
 
 type JwksResponse struct {
-	Keys []jwk.Key `json:"keys"`
+	Keys []any `json:"keys"`
 }
 
 func (a *API) WellKnownJwks(w http.ResponseWriter, r *http.Request) error {
 	config := a.config
 	resp := JwksResponse{
-		Keys: []jwk.Key{},
+		Keys: []any{},
 	}
 
 	for _, key := range config.JWT.Keys {
+		if key.Akp != nil {
+			resp.Keys = append(resp.Keys, key.Akp.PublicJWK())
+			continue
+		}
 		// don't expose hmac jwk in endpoint
 		if key.PublicKey == nil || key.PublicKey.KeyType() == jwa.OctetSeq {
 			continue
@@ -72,6 +77,12 @@ func (a *API) WellKnownOpenID(w http.ResponseWriter, r *http.Request) error {
 		issuer = issuer[:len(issuer)-1]
 	}
 
+	idTokenAlgs := []string{"RS256", "HS256", "ES256", "ES384", "ES512"} // TODO :: should create this based on signing key config?
+	// An ML-DSA signing key signs ID tokens too, so it is advertised only when one is configured.
+	if slices.Contains(config.JWT.ValidMethods, jwtmldsa.Alg) {
+		idTokenAlgs = append(idTokenAlgs, jwtmldsa.Alg)
+	}
+
 	response := OpenIDConfigurationResponse{
 		Issuer:                config.JWT.Issuer,
 		AuthorizationEndpoint: issuer + "/oauth/authorize",
@@ -84,7 +95,7 @@ func (a *API) WellKnownOpenID(w http.ResponseWriter, r *http.Request) error {
 		ResponseModesSupported:            []string{"query"},
 		GrantTypesSupported:               []string{"authorization_code", "refresh_token"},
 		SubjectTypesSupported:             []string{"public"},
-		IDTokenSigningAlgValuesSupported:  []string{"RS256", "HS256", "ES256", "ES384", "ES512"}, // TODO :: should create this based on signing key config?
+		IDTokenSigningAlgValuesSupported:  idTokenAlgs,
 		TokenEndpointAuthMethodsSupported: []string{"client_secret_basic", "client_secret_post", "none"},
 		CodeChallengeMethodsSupported:     []string{"S256", "plain"},
 		ScopesSupported:                   models.SupportedOAuthScopes,

@@ -12,6 +12,7 @@ import (
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/lestrrat-go/jwx/v2/jwk"
 	"github.com/supabase/auth/internal/conf/awskmsjwk"
+	"github.com/supabase/auth/internal/jwtmldsa"
 )
 
 type JwtKeysDecoder map[string]JwkInfo
@@ -19,6 +20,36 @@ type JwtKeysDecoder map[string]JwkInfo
 type JwkInfo struct {
 	PublicKey  jwk.Key `json:"public_key"`
 	PrivateKey jwk.Key `json:"private_key"`
+	// Akp is set instead of PublicKey/PrivateKey for RFC 9964 keys, which jwx cannot parse.
+	Akp *AkpKey `json:"-"`
+}
+
+// SigningMethod is jwtmldsa.SigningMethodMLDSA65 for an AKP entry, else GetSigningAlg(i.PrivateKey).
+func (i JwkInfo) SigningMethod() jwt.SigningMethod {
+	if i.Akp != nil {
+		return jwtmldsa.SigningMethodMLDSA65
+	}
+	return GetSigningAlg(i.PrivateKey)
+}
+
+// KeyID is i.Akp.Kid for an AKP entry, else i.PrivateKey.KeyID().
+func (i JwkInfo) KeyID() string {
+	if i.Akp != nil {
+		return i.Akp.Kid
+	}
+	return i.PrivateKey.KeyID()
+}
+
+// signingKeyFunc is what JWTConfiguration.SigningKey is set to: for an AKP entry a func returning
+// i.Akp.Private, else getSigningKey(i.PrivateKey) (which handles KMS).
+func (i JwkInfo) signingKeyFunc() (func(context.Context) (any, error), error) {
+	if i.Akp != nil {
+		private := i.Akp.Private
+		return func(context.Context) (any, error) {
+			return private, nil
+		}, nil
+	}
+	return getSigningKey(i.PrivateKey)
 }
 
 // Decode implements the Decoder interface
@@ -40,6 +71,14 @@ func (j *JwtKeysDecoder) Decode(value string) error {
 }
 
 func (j *JwtKeysDecoder) decodeKey(config JwtKeysDecoder, key []byte) error {
+	if IsAkp(key) {
+		k, err := ParseAkpKey(key)
+		if err != nil {
+			return err
+		}
+		config[k.Kid] = JwkInfo{Akp: k}
+		return nil
+	}
 	privJwk, err := jwk.ParseKey(key)
 	if err != nil {
 		return err
@@ -97,8 +136,14 @@ func (j *JwtKeysDecoder) Validate() error {
 	// Note that depending on the underlying key type, use of this method requires
 	// that multiple fields in the key are properly populated. For example, an EC
 	// key's "x", "y" fields cannot be validated unless the "crv" field is populated first.
-	signingKeys := []jwk.Key{}
+	signingKeys := 0
 	for _, key := range *j {
+		if key.Akp != nil {
+			if key.Akp.CanSign() {
+				signingKeys++
+			}
+			continue
+		}
 		if err := key.PrivateKey.Validate(); err != nil {
 			return err
 		}
@@ -110,28 +155,35 @@ func (j *JwtKeysDecoder) Validate() error {
 		}
 
 		if slices.Contains(key.PrivateKey.KeyOps(), jwk.KeyOpSign) {
-			signingKeys = append(signingKeys, key.PrivateKey)
+			signingKeys++
 		}
 	}
 
 	switch {
-	case len(signingKeys) == 0:
+	case signingKeys == 0:
 		return fmt.Errorf("no signing key detected")
-	case len(signingKeys) > 1:
+	case signingKeys > 1:
 		return fmt.Errorf("multiple signing keys detected, only 1 signing key is supported")
 	}
 
 	return nil
 }
 
-func GetSigningJwk(config *JWTConfiguration) (jwk.Key, error) {
+// GetSigningKeyInfo returns the one entry whose key may sign (jwx: key_ops has "sign"; AKP: CanSign).
+func GetSigningKeyInfo(config *JWTConfiguration) (JwkInfo, error) {
 	for _, key := range config.Keys {
+		if key.Akp != nil {
+			if key.Akp.CanSign() {
+				return key, nil
+			}
+			continue
+		}
 		// the private JWK with key_ops "sign" should be used as the signing key
 		if slices.Contains(key.PrivateKey.KeyOps(), jwk.KeyOpSign) {
-			return key.PrivateKey, nil
+			return key, nil
 		}
 	}
-	return nil, fmt.Errorf("no signing key found")
+	return JwkInfo{}, fmt.Errorf("no signing key found")
 }
 
 // kmsKeyARN returns the aws:kms:arn of a KMS-backed key and its region.
@@ -244,6 +296,9 @@ func GetSigningAlg(k jwk.Key) jwt.SigningMethod {
 
 func FindPublicKeyByKid(ctx context.Context, kid string, config *JWTConfiguration) (any, error) {
 	if k, ok := config.Keys[kid]; ok {
+		if k.Akp != nil {
+			return k.Akp.Public, nil
+		}
 		var key any
 		if err := k.PublicKey.Raw(&key); err != nil {
 			return nil, err

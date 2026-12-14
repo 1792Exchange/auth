@@ -1179,11 +1179,11 @@ func (config *GlobalConfiguration) ApplyDefaults() error {
 			return err
 		}
 	} else {
-		jwk, err := GetSigningJwk(&config.JWT)
+		info, err := GetSigningKeyInfo(&config.JWT)
 		if err != nil {
 			return err
 		}
-		sk, err := getSigningKey(jwk)
+		sk, err := info.signingKeyFunc()
 		if err != nil {
 			return err
 		}
@@ -1197,6 +1197,10 @@ func (config *GlobalConfiguration) ApplyDefaults() error {
 	if config.JWT.ValidMethods == nil {
 		config.JWT.ValidMethods = []string{}
 		for _, key := range config.JWT.Keys {
+			if key.Akp != nil {
+				config.JWT.ValidMethods = append(config.JWT.ValidMethods, key.Akp.Alg)
+				continue
+			}
 			config.JWT.ValidMethods = append(config.JWT.ValidMethods, key.PublicKey.Algorithm().String())
 		}
 

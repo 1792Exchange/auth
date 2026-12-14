@@ -2,11 +2,13 @@ package conf
 
 import (
 	"context"
+	"crypto/mldsa"
 	"crypto/rand"
 	"crypto/rsa"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"testing"
 
 	"github.com/golang-jwt/jwt/v5"
@@ -151,7 +153,7 @@ func TestJwtKeys(t *testing.T) {
 		require.Error(t, err)
 	}
 
-	// GetSigningJwk - valid
+	// GetSigningKeyInfo - valid
 	{
 		dec := make(JwtKeysDecoder)
 		m := helpToMap(t, testJwtKey)
@@ -173,19 +175,19 @@ func TestJwtKeys(t *testing.T) {
 		jwtConfig := &JWTConfiguration{
 			Keys: dec,
 		}
-		got, err := GetSigningJwk(jwtConfig)
+		got, err := GetSigningKeyInfo(jwtConfig)
 		require.NoError(t, err)
-		require.Equal(t, sigKey1, got)
+		require.Equal(t, sigKey1, got.PrivateKey)
 	}
 
-	// GetSigningJwk - not found
+	// GetSigningKeyInfo - not found
 	{
 		dec := make(JwtKeysDecoder)
 		jwtConfig := &JWTConfiguration{
 			Keys: dec,
 		}
-		got, err := GetSigningJwk(jwtConfig)
-		require.Nil(t, got)
+		got, err := GetSigningKeyInfo(jwtConfig)
+		require.Nil(t, got.PrivateKey)
 		require.Error(t, err)
 		require.Equal(t, "no signing key found", err.Error())
 	}
@@ -364,6 +366,104 @@ func TestJWTConfiguration(t *testing.T) {
 			}
 		})
 	}
+}
+
+type akpVectors struct {
+	JwkPrivate json.RawMessage `json:"jwk_private"`
+	JwkPublic  json.RawMessage `json:"jwk_public"`
+}
+
+func loadAkpVectors(t *testing.T) akpVectors {
+	t.Helper()
+	data, err := os.ReadFile("testdata/mldsa-vectors.json")
+	require.NoError(t, err)
+	var v akpVectors
+	require.NoError(t, json.Unmarshal(data, &v))
+	return v
+}
+
+func helpToECSigningJwk(t *testing.T) json.RawMessage {
+	t.Helper()
+	raw, err := json.Marshal(helpToMap(t, testJwtKey)["3"])
+	require.NoError(t, err)
+	return raw
+}
+
+func TestDecode_AkpSigningKey(t *testing.T) {
+	v := loadAkpVectors(t)
+
+	var decoder JwtKeysDecoder
+	require.NoError(t, decoder.Decode("["+string(v.JwkPrivate)+"]"))
+	require.NoError(t, decoder.Validate())
+	require.Len(t, decoder, 1)
+
+	cfg := &JWTConfiguration{Keys: decoder}
+	info, err := GetSigningKeyInfo(cfg)
+	require.NoError(t, err)
+	require.NotNil(t, info.Akp)
+	require.Nil(t, info.PrivateKey)
+	require.Nil(t, info.PublicKey)
+	require.Equal(t, info.Akp.Kid, info.KeyID())
+	require.Equal(t, "ML-DSA-65", info.SigningMethod().Alg())
+
+	fn, err := info.signingKeyFunc()
+	require.NoError(t, err)
+	key, err := fn(context.Background())
+	require.NoError(t, err)
+	require.IsType(t, &mldsa.PrivateKey{}, key)
+}
+
+func TestDecode_AkpBesideEC(t *testing.T) {
+	v := loadAkpVectors(t)
+
+	var decoder JwtKeysDecoder
+	require.NoError(t, decoder.Decode("["+string(helpToECSigningJwk(t))+","+string(v.JwkPublic)+"]"))
+	require.NoError(t, decoder.Validate())
+	require.Len(t, decoder, 2)
+
+	cfg := &JWTConfiguration{Keys: decoder}
+	info, err := GetSigningKeyInfo(cfg)
+	require.NoError(t, err)
+	require.Nil(t, info.Akp)
+	require.NotNil(t, info.PrivateKey)
+	require.Equal(t, "ES256", info.SigningMethod().Alg())
+
+	var akpPublic struct {
+		Kid string `json:"kid"`
+	}
+	require.NoError(t, json.Unmarshal(v.JwkPublic, &akpPublic))
+	key, err := FindPublicKeyByKid(context.Background(), akpPublic.Kid, cfg)
+	require.NoError(t, err)
+	require.IsType(t, &mldsa.PublicKey{}, key)
+}
+
+func TestValidate_TwoSigners(t *testing.T) {
+	v := loadAkpVectors(t)
+
+	var decoder JwtKeysDecoder
+	require.NoError(t, decoder.Decode("["+string(v.JwkPrivate)+","+string(helpToECSigningJwk(t))+"]"))
+
+	err := decoder.Validate()
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "multiple signing keys")
+}
+
+func TestValidMethods_Akp(t *testing.T) {
+	v := loadAkpVectors(t)
+
+	var decoder JwtKeysDecoder
+	require.NoError(t, decoder.Decode("["+string(v.JwkPrivate)+"]"))
+
+	globalConfig := GlobalConfiguration{
+		JWT: JWTConfiguration{
+			Secret: "testsecret",
+			KeyID:  "testkeyid",
+			Keys:   decoder,
+		},
+	}
+	require.NoError(t, globalConfig.ApplyDefaults())
+	require.Equal(t, []string{"ML-DSA-65"}, globalConfig.JWT.ValidMethods)
+	require.NotNil(t, globalConfig.JWT.SigningKey)
 }
 
 func helpToMap(t *testing.T, str string) map[string]map[string]interface{} {
